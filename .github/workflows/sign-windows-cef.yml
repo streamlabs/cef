@@ -37,7 +37,7 @@ jobs:
       CEF_SOURCE_ARCHIVE: ${{ inputs.source_archive }}
       CEF_SOURCE_SHA256: ${{ inputs.source_sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
@@ -55,7 +55,7 @@ jobs:
           }
       - name: Upload runtime binaries for signing
         id: upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-cef-runtime-${{ github.run_attempt }}
           path: |
@@ -81,9 +81,9 @@ jobs:
           $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           New-Item -ItemType Directory -Path $directory | Out-Null
           "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id || 'missing' }}
           path: ${{ steps.staging.outputs.directory }}
           merge-multiple: true
       - name: Sign the expected runtime binaries
@@ -106,7 +106,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
       - name: Upload signed runtime binaries
         id: upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: signed-cef-runtime-${{ github.run_attempt }}
           path: |
@@ -142,11 +142,19 @@ jobs:
       CEF_SOURCE_ARCHIVE: ${{ inputs.source_archive }}
       CEF_SOURCE_SHA256: ${{ inputs.source_sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - uses: actions/download-artifact@v8
+      - name: Check signed artifact ID
+        shell: pwsh
+        env:
+          SIGNED_ARTIFACT_ID: ${{ needs.sign.outputs.artifact_id }}
+        run: |
+          if ($env:SIGNED_ARTIFACT_ID -notmatch '^[0-9]+$') {
+            throw 'Expected exactly one signed artifact ID'
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           path: cef-signed
@@ -156,8 +164,9 @@ jobs:
         shell: pwsh
         run: |
           $names = $env:CEF_SIGNING_FILES.Split(',')
+          $bootstrapSigning = $env:CEF_SOURCE_ARCHIVE.StartsWith('cef_binary_7871_')
           ./.github/scripts/Test-CefSignatures.ps1 -Directory cef-signed `
-            -Names $names -Signer 'Logitech Inc'
+            -Names $names -Signer 'Logitech Inc' -RequireTimestamp -RequireMatchingThumbprints:$bootstrapSigning
           ./.github/scripts/Get-CefSigningSource.ps1 -Destination 'cef-source.zip'
           $sourceRuntime = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
           python .github/scripts/cef_signing_archive.py cef-source.zip stage $sourceRuntime
