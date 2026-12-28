@@ -37,6 +37,14 @@ jobs:
       CEF_SOURCE_ARCHIVE: ${{ inputs.source_archive }}
       CEF_SOURCE_SHA256: ${{ inputs.source_sha256 }}
     steps:
+      - name: Require the approved signing runner group
+        shell: pwsh
+        env:
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -67,7 +75,9 @@ jobs:
   sign:
     needs: prepare
     if: vars.WINDOWS_RELEASE_SIGNING == 'true'
-    runs-on: signing
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
     environment: windows-release-signing
     permissions: {}
     timeout-minutes: 30
