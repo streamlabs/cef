@@ -1,0 +1,210 @@
+name: Sign Windows x64 CEF distribution
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_archive:
+        description: Existing unsigned Windows x64 CEF ZIP basename
+        required: true
+        type: string
+      source_sha256:
+        description: SHA-256 of the unsigned ZIP, as pinned by OBS
+        required: true
+        type: string
+
+concurrency:
+  group: cef-windows-signing-${{ inputs.source_archive }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Keep these Release runtime sets in step with the corresponding OBS builds.
+  CEF_SIGNING_FILES: >-
+    ${{ format('chrome_elf.dll,dxcompiler.dll,libcef.dll,libEGL.dll,libGLESv2.dll,vk_swiftshader.dll,vulkan-1.dll{0}',
+    startsWith(inputs.source_archive, 'cef_binary_7871_') && ',bootstrap.exe,bootstrapc.exe' || '') }}
+  CEF_VENDOR_FILES: d3dcompiler_47.dll,dxil.dll
+
+jobs:
+  prepare:
+    if: vars.WINDOWS_RELEASE_SIGNING == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      CEF_SOURCE_ARCHIVE: ${{ inputs.source_archive }}
+      CEF_SOURCE_SHA256: ${{ inputs.source_sha256 }}
+    steps:
+      - name: Require the approved signing runner group
+        shell: pwsh
+        env:
+          SIGNING_RUNNER_GROUP: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_RUNNER_GROUP)) {
+            throw 'Configure the restricted WINDOWS_SIGNING_RUNNER_GROUP before enabling release signing'
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Download pinned source and stage runtime binaries
+        shell: pwsh
+        run: |
+          ./.github/scripts/Get-CefSigningSource.ps1 -Destination 'cef-source.zip' -CheckSignedKey
+          python .github/scripts/cef_signing_archive.py cef-source.zip stage cef-runtime
+          if ($LASTEXITCODE -ne 0) { throw 'CEF runtime staging failed.' }
+          ./.github/scripts/Test-CefSignatures.ps1 -Directory cef-runtime `
+            -Names ($env:CEF_VENDOR_FILES.Split(',')) -Signer 'Microsoft Corporation'
+          New-Item -ItemType Directory -Path cef-unsigned | Out-Null
+          foreach ($name in $env:CEF_SIGNING_FILES.Split(',')) {
+            Move-Item -LiteralPath "cef-runtime/$name" -Destination cef-unsigned
+          }
+      - name: Upload runtime binaries for signing
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-cef-runtime-${{ github.run_attempt }}
+          path: |
+            cef-unsigned/*.dll
+            cef-unsigned/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: prepare
+    if: vars.WINDOWS_RELEASE_SIGNING == 'true'
+    runs-on:
+      group: ${{ vars.WINDOWS_SIGNING_RUNNER_GROUP }}
+      labels: signing
+    environment: windows-release-signing
+    permissions: {}
+    timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Create signing directory
+        id: staging
+        shell: powershell
+        run: |
+          $directory = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $directory | Out-Null
+          "directory=$directory" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id || 'missing' }}
+          path: ${{ steps.staging.outputs.directory }}
+          merge-multiple: true
+      - name: Sign the expected runtime binaries
+        shell: powershell
+        working-directory: ${{ steps.staging.outputs.directory }}
+        run: |
+          $names = $env:CEF_SIGNING_FILES.Split(',')
+          $entries = @(Get-ChildItem -LiteralPath $PWD -Force)
+          if ($entries.Count -ne $names.Count -or @(Compare-Object $names $entries.Name -CaseSensitive).Count) {
+            throw 'Signing artifact does not match the expected CEF runtime binaries.'
+          }
+          foreach ($entry in $entries) {
+            if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Expected a regular file: $($entry.Name)"
+            }
+          }
+          $fileList = Join-Path $PWD 'signing-files.txt'
+          [IO.File]::WriteAllLines($fileList, [string[]]$entries.FullName)
+          logisign client --client logitech-cpg-sign-client --app streamlabs --filelist $fileList
+          if ($LASTEXITCODE -ne 0) { throw "logisign failed with exit code $LASTEXITCODE" }
+      - name: Upload signed runtime binaries
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: signed-cef-runtime-${{ github.run_attempt }}
+          path: |
+            ${{ steps.staging.outputs.directory }}/*.dll
+            ${{ steps.staging.outputs.directory }}/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Remove signing files
+        if: always() && steps.staging.outputs.directory != ''
+        shell: powershell
+        env:
+          SIGNING_DIRECTORY: ${{ steps.staging.outputs.directory }}
+        run: |
+          $directory = [IO.Path]::GetFullPath($env:SIGNING_DIRECTORY)
+          if ((Split-Path -Parent $directory) -ne [IO.Path]::GetFullPath($env:RUNNER_TEMP) -or
+              (Split-Path -Leaf $directory) -notmatch '\A[0-9a-f-]{36}\z') {
+            throw 'Unexpected signing directory.'
+          }
+          if (Test-Path -LiteralPath $directory) {
+            Remove-Item -LiteralPath $directory -Recurse -Force
+          }
+
+  publish:
+    needs: sign
+    if: vars.WINDOWS_RELEASE_SIGNING == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CEF_SOURCE_ARCHIVE: ${{ inputs.source_archive }}
+      CEF_SOURCE_SHA256: ${{ inputs.source_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check signed artifact ID
+        shell: pwsh
+        env:
+          SIGNED_ARTIFACT_ID: ${{ needs.sign.outputs.artifact_id }}
+        run: |
+          if ($env:SIGNED_ARTIFACT_ID -notmatch '^[0-9]+$') {
+            throw 'Expected exactly one signed artifact ID'
+          }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          path: cef-signed
+          merge-multiple: true
+      - name: Verify signatures and repack the pinned source ZIP
+        id: pack
+        shell: pwsh
+        run: |
+          $names = $env:CEF_SIGNING_FILES.Split(',')
+          $bootstrapSigning = $env:CEF_SOURCE_ARCHIVE.StartsWith('cef_binary_7871_')
+          ./.github/scripts/Test-CefSignatures.ps1 -Directory cef-signed `
+            -Names $names -Signer 'Logitech Inc' -RequireTimestamp -RequireMatchingThumbprints:$bootstrapSigning
+          ./.github/scripts/Get-CefSigningSource.ps1 -Destination 'cef-source.zip'
+          $sourceRuntime = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          python .github/scripts/cef_signing_archive.py cef-source.zip stage $sourceRuntime
+          if ($LASTEXITCODE -ne 0) { throw 'CEF runtime staging failed.' }
+          . ./.github/scripts/Assert-SignedPeMatchesSource.ps1
+          foreach ($name in $names) {
+            Assert-SignedPeMatchesSource -Source (Join-Path $sourceRuntime $name) -Signed (Join-Path cef-signed $name)
+          }
+          $signedArchive = [IO.Path]::GetFileNameWithoutExtension($env:CEF_SOURCE_ARCHIVE) + '-signed.zip'
+          python .github/scripts/cef_signing_archive.py cef-source.zip repack cef-signed $signedArchive
+          if ($LASTEXITCODE -ne 0) { throw 'CEF distribution repack failed.' }
+          $hash = (Get-FileHash -LiteralPath $signedArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Signed $signedArchive SHA-256: $hash"
+          "archive=$signedArchive" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.CEF_DIST_PUBLISH_ROLE_ARN }}
+          aws-region: us-west-2
+      - name: Publish the signed ZIP under its own S3 key
+        shell: pwsh
+        env:
+          SIGNED_ARCHIVE: ${{ steps.pack.outputs.archive }}
+          SIGNED_SHA256: ${{ steps.pack.outputs.sha256 }}
+        run: |
+          $checksum = [Convert]::ToBase64String([Convert]::FromHexString($env:SIGNED_SHA256))
+          aws s3api put-object --bucket streamlabs-cef-dist --key $env:SIGNED_ARCHIVE --body $env:SIGNED_ARCHIVE `
+            --if-none-match '*' --content-type application/zip --checksum-sha256 $checksum
+          if ($LASTEXITCODE -ne 0) { throw 'CEF distribution publish failed.' }
+          "Signed archive: ``$env:SIGNED_ARCHIVE``" >> $env:GITHUB_STEP_SUMMARY
+          "Signed SHA-256: ``$env:SIGNED_SHA256``" >> $env:GITHUB_STEP_SUMMARY
